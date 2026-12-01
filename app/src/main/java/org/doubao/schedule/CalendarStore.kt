@@ -60,12 +60,70 @@ object CalendarStore {
 
     fun writableCalendars(ctx: Context): List<CalInfo> = calendars(ctx).filter { it.writable }
 
+    /** Events 表里所有事件的最早 / 最晚 DTSTART */
+    private fun bounds(ctx: Context): Pair<Long, Long>? {
+        var mn = Long.MAX_VALUE
+        var mx = Long.MIN_VALUE
+        try {
+            ctx.contentResolver.query(
+                Events.CONTENT_URI, arrayOf(Events.DTSTART, Events.DTEND), null, null, null
+            )?.use { c ->
+                while (c.moveToNext()) {
+                    val s = c.getLong(0)
+                    val e = c.getLong(1)
+                    if (s > 0) {
+                        if (s < mn) mn = s
+                        if (e > s && e > mx) mx = e
+                        if (s > mx) mx = s
+                    }
+                }
+            }
+        } catch (t: Throwable) {
+            return null
+        }
+        if (mn == Long.MAX_VALUE || mx == Long.MIN_VALUE) return null
+        return mn to mx
+    }
+
+    /** 诊断信息：Events 表条数 / 重复条数 / 已取消条数 */
+    fun diagnose(ctx: Context): String {
+        var total = 0
+        var recurring = 0
+        var canceled = 0
+        var nullStart = 0
+        try {
+            ctx.contentResolver.query(
+                Events.CONTENT_URI,
+                arrayOf(Events._ID, Events.DTSTART, Events.RRULE, Events.STATUS),
+                null, null, null
+            )?.use { c ->
+                while (c.moveToNext()) {
+                    total++
+                    if (c.getLong(1) <= 0) nullStart++
+                    if (!c.getString(2).isNullOrBlank()) recurring++
+                    if (c.getInt(3) == Events.STATUS_CANCELED) canceled++
+                }
+            }
+        } catch (t: Throwable) {
+            return "读取失败：" + (t.message ?: t.javaClass.simpleName)
+        }
+        val inst = instances(ctx, null).size
+        val cals = calendars(ctx).size
+        return "Events 表 $total 条（其中重复 $recurring 条、已取消 $canceled 条、无开始时间 $nullStart 条）\n" +
+            "展开后实例 $inst 条\n" +
+            "日历账户 $cals 个"
+    }
+
     /** 读取系统日程（含重复日程展开），按开始时间升序 */
     fun instances(ctx: Context, query: String?): List<Event> {
         val now = System.currentTimeMillis()
+        // 用 Events 表里真实的最早/最晚时间决定展开范围，避免固定 ±400 天漏掉老日程
+        val b = bounds(ctx)
+        val from = if (b != null) minOf(b.first, now - RANGE_BACK) else now - RANGE_BACK
+        val to = if (b != null) maxOf(b.second, now + RANGE_FORWARD) else now + RANGE_FORWARD
         val builder = Instances.CONTENT_URI.buildUpon()
-        ContentUris.appendId(builder, now - RANGE_BACK)
-        ContentUris.appendId(builder, now + RANGE_FORWARD)
+        ContentUris.appendId(builder, from - 24L * 3600 * 1000)
+        ContentUris.appendId(builder, to + 24L * 3600 * 1000)
         val uri: Uri = builder.build()
 
         val proj = arrayOf(
@@ -81,7 +139,7 @@ object CalendarStore {
             Instances.CALENDAR_COLOR
         )
 
-        val sb = StringBuilder("${Instances.VISIBLE}=1")
+        val sb = StringBuilder("1=1")
         var args: Array<String>? = null
         if (!query.isNullOrBlank()) {
             sb.append(" AND (${Instances.TITLE} LIKE ? OR ${Instances.DESCRIPTION} LIKE ?)")

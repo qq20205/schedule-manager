@@ -467,15 +467,24 @@ class MainActivity : Activity() {
     }
 
     private fun showAbout() {
+        val diag = if (CalendarStore.hasPermission(this)) CalendarStore.diagnose(this) else "缺少日历权限"
+        val shown = adapter.rows.count { it is ScheduleAdapter.Row.Item }
         AlertDialog.Builder(this)
-            .setTitle("日程管家 1.1")
+            .setTitle("日程管家 1.2")
             .setMessage(
                 "直接管理系统日历：读取手机里所有日历（含 Google、本地、厂商账户）已有的日程，" +
                     "新建、修改、删除都会写回系统日历，其他 App 同步可见。\n\n" +
                     "“完成标记”只存在于本 App（系统日历没有完成状态），不会改动系统数据。\n\n" +
-                    "包名 org.doubao.schedule"
+                    "—— 诊断 ——\n$diag\n当前列表显示 $shown 条" +
+                    (if (!showDone) "（已隐藏完成项）" else "") +
+                    "\n\n包名 org.doubao.schedule"
             )
             .setPositiveButton("好", null)
+            .setNeutralButton("重新扫描") { _, _ ->
+                firstLoad = true
+                load()
+                Toast.makeText(this, "已重新读取", Toast.LENGTH_SHORT).show()
+            }
             .show()
     }
 }
