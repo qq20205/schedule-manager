@@ -31,6 +31,7 @@ class MainActivity : Activity() {
 
     private var query: String = ""
     private var showDone: Boolean = false
+    private var foldRecurring: Boolean = false
     private var firstLoad = true
 
     companion object {
@@ -285,9 +286,11 @@ class MainActivity : Activity() {
     private fun load() {
         if (!CalendarStore.hasPermission(this)) return
         val done = doneIds(this)
-        val events = CalendarStore.instances(this, query.ifBlank { null })
+        var events = CalendarStore.instances(this, query.ifBlank { null })
             .map { it.copy(done = done.contains(it.id)) }
             .filter { showDone || !it.done }
+        val seriesCount = events.map { it.id }.distinct().size
+        if (foldRecurring) events = foldSeries(events)
 
         val rows = ArrayList<ScheduleAdapter.Row>()
         val groups = LinkedHashMap<String, MutableList<Event>>()
@@ -314,8 +317,11 @@ class MainActivity : Activity() {
             val todayCount = events.count {
                 !it.done && Time.isSameDay(it.start, System.currentTimeMillis())
             }
-            val calCount = CalendarStore.calendars(this).size
-            subtitle.text = "$todayCount 项今天 · 共 ${events.size} 项 · $calCount 个日历"
+            subtitle.text = if (foldRecurring) {
+                "$todayCount 项今天 · 共 $seriesCount 个日程"
+            } else {
+                "$todayCount 项今天 · ${events.size} 条 · $seriesCount 个日程"
+            }
             emptyTitle.text = "这段时间没有日程"
             emptySub.text = "系统日历里未来一年内都是空的，新建一条试试"
         }
@@ -323,6 +329,32 @@ class MainActivity : Activity() {
         if (firstLoad && rows.isNotEmpty()) {
             firstLoad = false
             scrollToToday()
+        }
+    }
+
+    /** 重复日程每个系列只留最近一次（未来的取最近，全过期的取最后一次） */
+    private fun foldSeries(list: List<Event>): List<Event> {
+        val now = System.currentTimeMillis()
+        val keep = HashMap<Long, Event>()
+        for (e in list) {
+            if (!e.recurring) continue
+            val cur = keep[e.id]
+            if (cur == null) {
+                keep[e.id] = e
+                continue
+            }
+            val curPast = cur.start < now
+            val newPast = e.start < now
+            when {
+                curPast && !newPast -> keep[e.id] = e
+                !curPast && newPast -> {}
+                newPast -> if (e.start > cur.start) keep[e.id] = e
+                else -> if (e.start < cur.start) keep[e.id] = e
+            }
+        }
+        return list.filter {
+            if (!it.recurring) true
+            else keep[it.id]?.let { k -> k.start == it.start && k.end == it.end } == true
         }
     }
 
@@ -420,9 +452,9 @@ class MainActivity : Activity() {
     private fun showMore() {
         val labels = arrayOf(
             if (showDone) "隐藏已完成" else "显示已完成",
-            "清除所有完成标记",
+            if (foldRecurring) "重复日程：展开每次" else "重复日程：合并成一条",
             "查看系统日历列表",
-            "关于"
+            "关于 / 数据诊断"
         )
         AlertDialog.Builder(this)
             .setItems(labels) { _, which ->
@@ -432,8 +464,14 @@ class MainActivity : Activity() {
                         load()
                     }
                     1 -> {
-                        saveDoneIds(this, emptySet())
+                        foldRecurring = !foldRecurring
+                        firstLoad = true
                         load()
+                        Toast.makeText(
+                            this,
+                            if (foldRecurring) "重复日程已合并，一个系列显示一条" else "重复日程每条出现都会列出",
+                            Toast.LENGTH_SHORT
+                        ).show()
                     }
                     2 -> showCalendars()
                     3 -> showAbout()
@@ -470,7 +508,7 @@ class MainActivity : Activity() {
         val diag = if (CalendarStore.hasPermission(this)) CalendarStore.diagnose(this) else "缺少日历权限"
         val shown = adapter.rows.count { it is ScheduleAdapter.Row.Item }
         AlertDialog.Builder(this)
-            .setTitle("日程管家 1.2")
+            .setTitle("日程管家 1.3")
             .setMessage(
                 "直接管理系统日历：读取手机里所有日历（含 Google、本地、厂商账户）已有的日程，" +
                     "新建、修改、删除都会写回系统日历，其他 App 同步可见。\n\n" +

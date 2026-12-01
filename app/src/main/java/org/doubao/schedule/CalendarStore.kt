@@ -85,7 +85,7 @@ object CalendarStore {
         return mn to mx
     }
 
-    /** 诊断信息：Events 表条数 / 重复条数 / 已取消条数 */
+    /** 诊断信息：Events 表条数 / 实例条数 / 展开最多的几条系列 */
     fun diagnose(ctx: Context): String {
         var total = 0
         var recurring = 0
@@ -107,89 +107,38 @@ object CalendarStore {
         } catch (t: Throwable) {
             return "读取失败：" + (t.message ?: t.javaClass.simpleName)
         }
-        val inst = instances(ctx, null).size
+
+        val inst = instances(ctx, null)
         val cals = calendars(ctx).size
-        return "Events 表 $total 条（其中重复 $recurring 条、已取消 $canceled 条、无开始时间 $nullStart 条）\n" +
-            "展开后实例 $inst 条\n" +
-            "日历账户 $cals 个"
-    }
 
-    /** 读取系统日程（含重复日程展开），按开始时间升序 */
-    fun instances(ctx: Context, query: String?): List<Event> {
-        val now = System.currentTimeMillis()
-        // 用 Events 表里真实的最早/最晚时间决定展开范围，避免固定 ±400 天漏掉老日程
-        val b = bounds(ctx)
-        val from = if (b != null) minOf(b.first, now - RANGE_BACK) else now - RANGE_BACK
-        val to = if (b != null) maxOf(b.second, now + RANGE_FORWARD) else now + RANGE_FORWARD
-        val builder = Instances.CONTENT_URI.buildUpon()
-        ContentUris.appendId(builder, from - 24L * 3600 * 1000)
-        ContentUris.appendId(builder, to + 24L * 3600 * 1000)
-        val uri: Uri = builder.build()
-
-        val proj = arrayOf(
-            Instances.EVENT_ID,
-            Instances.CALENDAR_ID,
-            Instances.TITLE,
-            Instances.DESCRIPTION,
-            Instances.BEGIN,
-            Instances.END,
-            Instances.ALL_DAY,
-            Instances.RRULE,
-            Instances.EVENT_LOCATION,
-            Instances.CALENDAR_COLOR
-        )
-
-        val sb = StringBuilder("1=1")
-        var args: Array<String>? = null
-        if (!query.isNullOrBlank()) {
-            sb.append(" AND (${Instances.TITLE} LIKE ? OR ${Instances.DESCRIPTION} LIKE ?)")
-            args = arrayOf("%${query.trim()}%", "%${query.trim()}%")
+        val cnt = LinkedHashMap<Long, Int>()
+        val titles = HashMap<Long, String>()
+        val recIds = HashSet<Long>()
+        for (e in inst) {
+            cnt[e.id] = (cnt[e.id] ?: 0) + 1
+            titles[e.id] = e.title
+            if (e.recurring) recIds.add(e.id)
         }
 
-        val out = ArrayList<Event>()
-        try {
-            ctx.contentResolver.query(uri, proj, sb.toString(), args, null)?.use { c ->
-                while (c.moveToNext()) {
-                    val eventId = c.getLong(0)
-                    val calId = c.getLong(1)
-                    val title = c.getString(2) ?: ""
-                    val desc = c.getString(3) ?: ""
-                    val rawBegin = c.getLong(4)
-                    val rawEnd = c.getLong(5)
-                    val allDay = c.getInt(6) == 1
-                    val rrule = c.getString(7)
-                    val loc = c.getString(8) ?: ""
-                    val color = c.getInt(9)
+        val sb = StringBuilder()
+        sb.append("系统日历 Events 表：").append(total).append(" 条日程\n")
+        sb.append("（其中重复系列 ").append(recurring).append(" 条、已取消 ")
+            .append(canceled).append(" 条、无开始时间 ").append(nullStart).append(" 条）\n\n")
+        sb.append("展开成实例：").append(inst.size).append(" 条，来自 ")
+            .append(cnt.size).append(" 个日程系列\n")
+        sb.append("日历账户：").append(cals).append(" 个\n")
 
-                    val begin: Long
-                    var end: Long
-                    if (allDay) {
-                        begin = Time.allDayToLocal(rawBegin)
-                        end = if (rawEnd > 0) Time.allDayToLocal(rawEnd) - 1L else Time.dayEnd(begin)
-                    } else {
-                        begin = rawBegin
-                        end = if (rawEnd > 0) rawEnd else rawBegin + 3600_000L
-                    }
-                    out.add(
-                        Event(
-                            id = eventId,
-                            title = title,
-                            note = desc,
-                            start = begin,
-                            end = end,
-                            allDay = allDay,
-                            calendarId = calId,
-                            recurring = !rrule.isNullOrBlank(),
-                            color = color,
-                            location = loc
-                        )
-                    )
-                }
+        if (recIds.isNotEmpty()) {
+            sb.append("\n展开次数最多（重复系列一个顶多条）：\n")
+            val top = cnt.entries.sortedByDescending { it.value }.take(5)
+            for (t in top) {
+                val rec = if (recIds.contains(t.key)) "重复" else "单次"
+                sb.append("· ").append(titles[t.key] ?: "(无标题)")
+                    .append("  [").append(rec).append("] × ").append(t.value).append("\n")
             }
-        } catch (e: SecurityException) {
-            return emptyList()
+            sb.append("\n同一个系列每次出现都算一条，所以实例数远多于 Events 表条数。")
         }
-        return out
+        return sb.toString()
     }
 
     /** 按 event id 读单条（不含重复展开） */
