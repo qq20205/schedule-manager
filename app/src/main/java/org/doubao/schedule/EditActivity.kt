@@ -191,7 +191,7 @@ class EditActivity : Activity() {
         val lp = LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
         )
-        lp.topMargin = Ui.dp(this, 8)
+        lp.topMargin = Ui.dp(this, 8f)
         card.layoutParams = lp
 
         allDayBox = CheckBox(this)
