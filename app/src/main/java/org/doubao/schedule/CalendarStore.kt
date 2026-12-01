@@ -85,6 +85,84 @@ object CalendarStore {
         return mn to mx
     }
 
+    /** 读取系统日程（含重复日程展开），按开始时间升序 */
+    fun instances(ctx: Context, query: String?): List<Event> {
+        val now = System.currentTimeMillis()
+        // 用 Events 表里真实的最早/最晚时间决定展开范围，避免固定 ±400 天漏掉老日程
+        val b = bounds(ctx)
+        val from = if (b != null) minOf(b.first, now - RANGE_BACK) else now - RANGE_BACK
+        val to = if (b != null) maxOf(b.second, now + RANGE_FORWARD) else now + RANGE_FORWARD
+        val builder = Instances.CONTENT_URI.buildUpon()
+        ContentUris.appendId(builder, from - 24L * 3600 * 1000)
+        ContentUris.appendId(builder, to + 24L * 3600 * 1000)
+        val uri: Uri = builder.build()
+
+        val proj = arrayOf(
+            Instances.EVENT_ID,
+            Instances.CALENDAR_ID,
+            Instances.TITLE,
+            Instances.DESCRIPTION,
+            Instances.BEGIN,
+            Instances.END,
+            Instances.ALL_DAY,
+            Instances.RRULE,
+            Instances.EVENT_LOCATION,
+            Instances.CALENDAR_COLOR
+        )
+
+        val sb = StringBuilder("1=1")
+        var args: Array<String>? = null
+        if (!query.isNullOrBlank()) {
+            sb.append(" AND (${Instances.TITLE} LIKE ? OR ${Instances.DESCRIPTION} LIKE ?)")
+            args = arrayOf("%${query.trim()}%", "%${query.trim()}%")
+        }
+
+        val out = ArrayList<Event>()
+        try {
+            ctx.contentResolver.query(uri, proj, sb.toString(), args, null)?.use { c ->
+                while (c.moveToNext()) {
+                    val eventId = c.getLong(0)
+                    val calId = c.getLong(1)
+                    val title = c.getString(2) ?: ""
+                    val desc = c.getString(3) ?: ""
+                    val rawBegin = c.getLong(4)
+                    val rawEnd = c.getLong(5)
+                    val allDay = c.getInt(6) == 1
+                    val rrule = c.getString(7)
+                    val loc = c.getString(8) ?: ""
+                    val color = c.getInt(9)
+
+                    val begin: Long
+                    var end: Long
+                    if (allDay) {
+                        begin = Time.allDayToLocal(rawBegin)
+                        end = if (rawEnd > 0) Time.allDayToLocal(rawEnd) - 1L else Time.dayEnd(begin)
+                    } else {
+                        begin = rawBegin
+                        end = if (rawEnd > 0) rawEnd else rawBegin + 3600_000L
+                    }
+                    out.add(
+                        Event(
+                            id = eventId,
+                            title = title,
+                            note = desc,
+                            start = begin,
+                            end = end,
+                            allDay = allDay,
+                            calendarId = calId,
+                            recurring = !rrule.isNullOrBlank(),
+                            color = color,
+                            location = loc
+                        )
+                    )
+                }
+            }
+        } catch (e: SecurityException) {
+            return emptyList()
+        }
+        return out
+    }
+
     /** 诊断信息：Events 表条数 / 实例条数 / 展开最多的几条系列 */
     fun diagnose(ctx: Context): String {
         var total = 0
