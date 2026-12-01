@@ -406,21 +406,72 @@ class MainActivity : Activity() {
     }
 
     private fun confirmDelete(e: Event) {
-        val extra = if (e.recurring) "\n\n这是一个重复日程，删除会影响系统日历里的整个系列。" else ""
+        val clones = try {
+            CalendarStore.clonesOf(this, e)
+        } catch (t: Throwable) {
+            emptyList()
+        }
+        val recExtra = if (e.recurring) "\n\n这是重复日程，删除会清掉整个系列。" else ""
+
+        if (clones.isEmpty()) {
+            AlertDialog.Builder(this)
+                .setTitle("删除日程")
+                .setMessage("确定从系统日历中删除「${e.title}」？$recExtra")
+                .setPositiveButton("删除") { _, _ -> deleteAll(listOf(e)) }
+                .setNegativeButton("取消", null)
+                .show()
+            return
+        }
+
+        val names = clones.map { CalendarStore.calendarName(this, it.calendarId) }
+            .distinct().joinToString("、")
         AlertDialog.Builder(this)
-            .setTitle("删除日程")
-            .setMessage("确定从系统日历中删除「${e.title}」？$extra")
-            .setPositiveButton("删除") { _, _ ->
-                try {
-                    CalendarStore.delete(this, e.id)
-                    load()
-                    Toast.makeText(this, "已从系统日历删除", Toast.LENGTH_SHORT).show()
-                } catch (t: Throwable) {
-                    Toast.makeText(this, t.message ?: "删除失败", Toast.LENGTH_LONG).show()
-                }
-            }
+            .setTitle("系统里有 ${clones.size + 1} 份「${e.title}」")
+            .setMessage(
+                "这条日程在系统日历里存了 ${clones.size + 1} 份，分别在：${names}。" +
+                    "只删一份的话，其他日历里那份还会显示。\n\n要一起删掉吗？$recExtra"
+            )
+            .setPositiveButton("全部删除") { _, _ -> deleteAll(listOf(e) + clones) }
+            .setNeutralButton("只删这条") { _, _ -> deleteAll(listOf(e)) }
             .setNegativeButton("取消", null)
             .show()
+    }
+
+    private fun deleteAll(list: List<Event>) {
+        var ok = 0
+        val failed = ArrayList<String>()
+        for (x in list) {
+            try {
+                CalendarStore.delete(this, x.id)
+                if (CalendarStore.loadOne(this, x.id) != null) {
+                    failed.add(CalendarStore.calendarName(this, x.calendarId) + "（删了还在）")
+                } else {
+                    ok++
+                }
+            } catch (t: Throwable) {
+                failed.add(CalendarStore.calendarName(this, x.calendarId) + "：" + (t.message ?: "删除失败"))
+            }
+        }
+        // 顺手清掉本地完成标记，避免已删的 id 还挂着
+        val done = doneIds(this)
+        for (x in list) done.remove(x.id)
+        saveDoneIds(this, done)
+
+        load()
+
+        if (failed.isEmpty()) {
+            Toast.makeText(this, "已删除 $ok 条", Toast.LENGTH_SHORT).show()
+        } else {
+            AlertDialog.Builder(this)
+                .setTitle("有 ${failed.size} 条没删掉")
+                .setMessage(
+                    failed.joinToString("\n") +
+                        "\n\n这些日程所在的日历可能是只读的（比如厂商预置、订阅日历），" +
+                        "系统不允许第三方 App 删除，只能到系统日历 App 里停用或删除该日历。"
+                )
+                .setPositiveButton("好", null)
+                .show()
+        }
     }
 
     private fun showSearch() {

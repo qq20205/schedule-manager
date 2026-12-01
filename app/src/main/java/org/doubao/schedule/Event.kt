@@ -14,7 +14,8 @@ data class Event(
     val location: String = "",
     val freq: String = "",
     val canceled: Boolean = false,
-    val hasTime: Boolean = true
+    val hasTime: Boolean = true,
+    val rawStart: Long = 0
 ) {
     val freqLabel: String
         get() = when (freq) {

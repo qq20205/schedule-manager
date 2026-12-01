@@ -132,7 +132,8 @@ object CalendarStore {
                             location = c.getString(8) ?: "",
                             freq = freqOf(c.getString(7)),
                             canceled = c.getInt(10) == Events.STATUS_CANCELED,
-                            hasTime = rawStart > 0
+                            hasTime = rawStart > 0,
+                            rawStart = start
                         )
                     )
                 }
@@ -362,6 +363,22 @@ object CalendarStore {
         }
         return null
     }
+
+    /** 同名 + 同原始开始时间的副本（不同日历账户各存一份很常见） */
+    fun clonesOf(ctx: Context, target: Event): List<Event> {
+        val base = if (target.rawStart > 0) target.rawStart else target.start
+        return events(ctx).filter {
+            it.id != target.id &&
+                it.title == target.title &&
+                Math.abs((if (it.rawStart > 0) it.rawStart else it.start) - base) <= 60_000L
+        }
+    }
+
+    fun calendarName(ctx: Context, id: Long): String =
+        calendars(ctx).firstOrNull { it.id == id }?.name ?: "未知日历"
+
+    fun calendarWritable(ctx: Context, id: Long): Boolean =
+        calendars(ctx).firstOrNull { it.id == id }?.writable ?: false
 
     fun insert(ctx: Context, e: Event): Long {
         val calId = e.calendarId
