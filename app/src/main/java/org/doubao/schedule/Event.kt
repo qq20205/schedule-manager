@@ -7,5 +7,9 @@ data class Event(
     val start: Long,
     val end: Long,
     val allDay: Boolean = false,
-    val done: Boolean = false
+    val done: Boolean = false,
+    val calendarId: Long = 0,
+    val recurring: Boolean = false,
+    val color: Int = 0,
+    val location: String = ""
 )

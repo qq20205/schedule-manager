@@ -1,8 +1,10 @@
 package org.doubao.schedule
 
+import android.Manifest
 import android.app.Activity
 import android.app.AlertDialog
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.graphics.Color
 import android.graphics.drawable.ColorDrawable
 import android.os.Bundle
@@ -15,23 +17,47 @@ import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.ListView
 import android.widget.TextView
+import android.widget.Toast
 
 class MainActivity : Activity() {
 
-    private lateinit var db: Db
     private lateinit var adapter: ScheduleAdapter
     private lateinit var listView: ListView
     private lateinit var emptyBox: LinearLayout
+    private lateinit var emptyTitle: TextView
+    private lateinit var emptySub: TextView
+    private lateinit var permBox: LinearLayout
     private lateinit var subtitle: TextView
-    private lateinit var titleText: TextView
 
     private var query: String = ""
     private var showDone: Boolean = false
     private var firstLoad = true
 
+    companion object {
+        private const val REQ_CAL = 1001
+        private const val SP = "schedule_prefs"
+        private const val KEY_DONE = "done_ids"
+        private const val KEY_LAST_CAL = "last_calendar_id"
+        private const val KEY_LAST_CAL_NAME = "last_calendar_name"
+
+        fun doneIds(act: Activity): MutableSet<Long> {
+            val sp = act.getSharedPreferences(SP, MODE_PRIVATE)
+            val raw = sp.getString(KEY_DONE, "").orEmpty()
+            val set = HashSet<Long>()
+            for (s in raw.split(",")) {
+                if (s.isNotBlank()) s.toLongOrNull()?.let { set.add(it) }
+            }
+            return set
+        }
+
+        fun saveDoneIds(act: Activity, ids: Set<Long>) {
+            act.getSharedPreferences(SP, MODE_PRIVATE).edit()
+                .putString(KEY_DONE, ids.joinToString(",")).apply()
+        }
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        db = Db.get(this)
 
         window.statusBarColor = Color.parseColor(Ui.BG)
         window.navigationBarColor = Color.parseColor(Ui.BG)
@@ -39,7 +65,6 @@ class MainActivity : Activity() {
         val root = LinearLayout(this)
         root.orientation = LinearLayout.VERTICAL
         root.setBackgroundColor(Color.parseColor(Ui.BG))
-
         root.addView(buildTopBar())
 
         val content = FrameLayout(this)
@@ -56,7 +81,7 @@ class MainActivity : Activity() {
         listView.selector = ColorDrawable(Color.parseColor("#1A6C9BFF"))
         listView.setOnItemClickListener { _, _, position, _ ->
             val row = adapter.rows[position]
-            if (row is ScheduleAdapter.Row.Item) openEdit(row.event.id)
+            if (row is ScheduleAdapter.Row.Item) openEdit(row.event)
         }
         listView.setOnItemLongClickListener { _, _, position, _ ->
             val row = adapter.rows[position]
@@ -75,6 +100,12 @@ class MainActivity : Activity() {
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT
         ))
 
+        permBox = buildPermissionBox()
+        permBox.visibility = View.GONE
+        content.addView(permBox, FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT
+        ))
+
         root.addView(content)
         root.addView(buildBottomBar())
 
@@ -83,6 +114,8 @@ class MainActivity : Activity() {
         Ui.onSystemBarInsets(root) { top, bottom ->
             root.setPadding(0, top, 0, bottom)
         }
+
+        if (CalendarStore.hasPermission(this)) load() else askPermission()
     }
 
     private fun buildTopBar(): View {
@@ -95,10 +128,9 @@ class MainActivity : Activity() {
         col.orientation = LinearLayout.VERTICAL
         col.layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
 
-        titleText = Ui.label(this, "日程", 23f, Ui.TEXT, true)
-        col.addView(titleText)
+        col.addView(Ui.label(this, "日程", 23f, Ui.TEXT, true))
 
-        subtitle = Ui.muted(this, "", 11.5f)
+        subtitle = Ui.muted(this, "系统日历", 11.5f)
         val slp = LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT
         )
@@ -129,23 +161,60 @@ class MainActivity : Activity() {
         icon.gravity = Gravity.CENTER
         box.addView(icon)
 
-        val t = Ui.label(this, "还没有日程", 15f, Ui.TEXT, true)
-        t.gravity = Gravity.CENTER
+        emptyTitle = Ui.label(this, "这段时间没有日程", 15f, Ui.TEXT, true)
+        emptyTitle.gravity = Gravity.CENTER
         val lp = LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT
         )
         lp.topMargin = Ui.dp(this, 10f)
-        t.layoutParams = lp
-        box.addView(t)
+        emptyTitle.layoutParams = lp
+        box.addView(emptyTitle)
 
-        val s = Ui.muted(this, "点下面的按钮，记下第一件事", 12f)
-        s.gravity = Gravity.CENTER
+        emptySub = Ui.muted(this, "系统日历里未来一年内都是空的，新建一条试试", 12f)
+        emptySub.gravity = Gravity.CENTER
         val slp = LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT
         )
         slp.topMargin = Ui.dp(this, 6f)
+        emptySub.layoutParams = slp
+        box.addView(emptySub)
+
+        return box
+    }
+
+    private fun buildPermissionBox(): LinearLayout {
+        val box = LinearLayout(this)
+        box.orientation = LinearLayout.VERTICAL
+        box.gravity = Gravity.CENTER
+        box.setPadding(Ui.dp(this, 34f), 0, Ui.dp(this, 34f), Ui.dp(this, 60f))
+
+        val t = Ui.label(this, "需要读取系统日历", 16f, Ui.TEXT, true)
+        t.gravity = Gravity.CENTER
+        box.addView(t)
+
+        val s = Ui.muted(
+            this,
+            "授予日历权限后，这里会显示你手机日历里已有的日程，" +
+                "新建和删除也会直接写进系统日历，其他 App 能同步看到。",
+            12.5f
+        )
+        s.gravity = Gravity.CENTER
+        val slp = LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+        )
+        slp.topMargin = Ui.dp(this, 10f)
         s.layoutParams = slp
         box.addView(s)
+
+        val btn = Ui.button(this, "授予日历权限", true)
+        btn.gravity = Gravity.CENTER
+        val blp = LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT
+        )
+        blp.topMargin = Ui.dp(this, 18f)
+        btn.layoutParams = blp
+        btn.setOnClickListener { askPermission() }
+        box.addView(btn)
 
         return box
     }
@@ -166,19 +235,60 @@ class MainActivity : Activity() {
             ViewGroup.LayoutParams.MATCH_PARENT, Ui.dp(this, 48f)
         )
         add.isClickable = true
-        add.setOnClickListener { openEdit(-1L) }
+        add.setOnClickListener {
+            if (!CalendarStore.hasPermission(this)) {
+                askPermission()
+                return@setOnClickListener
+            }
+            openEdit(null)
+        }
         bottom.addView(add)
 
         return bottom
     }
 
+    private fun askPermission() {
+        permBox.visibility = View.VISIBLE
+        listView.visibility = View.GONE
+        emptyBox.visibility = View.GONE
+        subtitle.text = "需要日历权限"
+        requestPermissions(
+            arrayOf(Manifest.permission.READ_CALENDAR, Manifest.permission.WRITE_CALENDAR),
+            REQ_CAL
+        )
+    }
+
+    override fun onRequestPermissionsResult(
+        requestCode: Int,
+        permissions: Array<out String>,
+        grantResults: IntArray
+    ) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode == REQ_CAL) {
+            if (CalendarStore.hasPermission(this)) {
+                permBox.visibility = View.GONE
+                listView.visibility = View.VISIBLE
+                load()
+            } else {
+                permBox.visibility = View.VISIBLE
+                listView.visibility = View.GONE
+                Toast.makeText(this, "没有日历权限就读不到系统日程", Toast.LENGTH_LONG).show()
+            }
+        }
+    }
+
     override fun onResume() {
         super.onResume()
-        load()
+        if (CalendarStore.hasPermission(this)) load()
     }
 
     private fun load() {
-        val events = db.list(query.ifBlank { null }, showDone)
+        if (!CalendarStore.hasPermission(this)) return
+        val done = doneIds(this)
+        val events = CalendarStore.instances(this, query.ifBlank { null })
+            .map { it.copy(done = done.contains(it.id)) }
+            .filter { showDone || !it.done }
+
         val rows = ArrayList<ScheduleAdapter.Row>()
         val groups = LinkedHashMap<String, MutableList<Event>>()
         for (e in events) {
@@ -193,15 +303,21 @@ class MainActivity : Activity() {
         adapter.rows = rows
 
         emptyBox.visibility = if (rows.isEmpty()) View.VISIBLE else View.GONE
+        listView.visibility = View.VISIBLE
+        permBox.visibility = View.GONE
 
-        val total = db.count()
-        subtitle.text = if (query.isNotBlank()) {
-            "搜索「$query」· ${events.size} 项"
+        if (query.isNotBlank()) {
+            subtitle.text = "搜索「$query」· ${events.size} 项"
+            emptyTitle.text = "没搜到相关日程"
+            emptySub.text = "换个关键词试试"
         } else {
             val todayCount = events.count {
                 !it.done && Time.isSameDay(it.start, System.currentTimeMillis())
             }
-            "$todayCount 项今天 · 共 $total 项"
+            val calCount = CalendarStore.calendars(this).size
+            subtitle.text = "$todayCount 项今天 · 共 ${events.size} 项 · $calCount 个日历"
+            emptyTitle.text = "这段时间没有日程"
+            emptySub.text = "系统日历里未来一年内都是空的，新建一条试试"
         }
 
         if (firstLoad && rows.isNotEmpty()) {
@@ -223,13 +339,18 @@ class MainActivity : Activity() {
     }
 
     private fun toggleDone(e: Event) {
-        db.setDone(e.id, !e.done)
+        val done = doneIds(this)
+        if (done.contains(e.id)) done.remove(e.id) else done.add(e.id)
+        saveDoneIds(this, done)
         load()
     }
 
-    private fun openEdit(id: Long) {
+    private fun openEdit(e: Event?) {
         val i = Intent(this, EditActivity::class.java)
-        if (id > 0) i.putExtra("id", id)
+        if (e != null) {
+            i.putExtra("id", e.id)
+            i.putExtra("calendar_id", e.calendarId)
+        }
         startActivity(i)
     }
 
@@ -244,7 +365,7 @@ class MainActivity : Activity() {
             .setItems(labels) { _, which ->
                 when (which) {
                     0 -> toggleDone(e)
-                    1 -> openEdit(e.id)
+                    1 -> openEdit(e)
                     2 -> confirmDelete(e)
                 }
             }
@@ -253,12 +374,18 @@ class MainActivity : Activity() {
     }
 
     private fun confirmDelete(e: Event) {
+        val extra = if (e.recurring) "\n\n这是一个重复日程，删除会影响系统日历里的整个系列。" else ""
         AlertDialog.Builder(this)
             .setTitle("删除日程")
-            .setMessage("确定删除「${e.title}」？")
+            .setMessage("确定从系统日历中删除「${e.title}」？$extra")
             .setPositiveButton("删除") { _, _ ->
-                db.delete(e.id)
-                load()
+                try {
+                    CalendarStore.delete(this, e.id)
+                    load()
+                    Toast.makeText(this, "已从系统日历删除", Toast.LENGTH_SHORT).show()
+                } catch (t: Throwable) {
+                    Toast.makeText(this, t.message ?: "删除失败", Toast.LENGTH_LONG).show()
+                }
             }
             .setNegativeButton("取消", null)
             .show()
@@ -276,7 +403,7 @@ class MainActivity : Activity() {
         input.setPadding(pad, pad, pad, pad)
 
         AlertDialog.Builder(this)
-            .setTitle("搜索")
+            .setTitle("搜索系统日程")
             .setView(input)
             .setPositiveButton("确定") { _, _ ->
                 query = input.text.toString()
@@ -292,8 +419,9 @@ class MainActivity : Activity() {
 
     private fun showMore() {
         val labels = arrayOf(
-            if (showDone) "隐藏已完成的日程" else "显示已完成的日程",
-            "清空已完成",
+            if (showDone) "隐藏已完成" else "显示已完成",
+            "清除所有完成标记",
+            "查看系统日历列表",
             "关于"
         )
         AlertDialog.Builder(this)
@@ -303,31 +431,48 @@ class MainActivity : Activity() {
                         showDone = !showDone
                         load()
                     }
-                    1 -> clearDone()
-                    2 -> showAbout()
+                    1 -> {
+                        saveDoneIds(this, emptySet())
+                        load()
+                    }
+                    2 -> showCalendars()
+                    3 -> showAbout()
                 }
             }
             .show()
     }
 
-    private fun clearDone() {
+    private fun showCalendars() {
+        if (!CalendarStore.hasPermission(this)) {
+            askPermission()
+            return
+        }
+        val cals = CalendarStore.calendars(this)
+        if (cals.isEmpty()) {
+            Toast.makeText(this, "系统里没有找到任何日历账户", Toast.LENGTH_LONG).show()
+            return
+        }
+        val lines = StringBuilder()
+        for (c in cals) {
+            lines.append(if (c.writable) "可写 · " else "只读 · ")
+                .append(c.name)
+                .append(if (c.account.isNotBlank()) "（${c.account}）" else "")
+                .append("\n")
+        }
         AlertDialog.Builder(this)
-            .setTitle("清空已完成")
-            .setMessage("会删除所有标记为完成的日程，无法恢复。")
-            .setPositiveButton("清空") { _, _ ->
-                db.clearDone()
-                load()
-            }
-            .setNegativeButton("取消", null)
+            .setTitle("系统日历（${cals.size} 个）")
+            .setMessage(lines.toString())
+            .setPositiveButton("好", null)
             .show()
     }
 
     private fun showAbout() {
         AlertDialog.Builder(this)
-            .setTitle("日程管家 1.0")
+            .setTitle("日程管家 1.1")
             .setMessage(
-                "本地日程管理：新建、编辑、删除、完成标记、按日期分组、搜索。\n" +
-                    "数据保存在手机本地 SQLite，不联网、不上传。\n\n" +
+                "直接管理系统日历：读取手机里所有日历（含 Google、本地、厂商账户）已有的日程，" +
+                    "新建、修改、删除都会写回系统日历，其他 App 同步可见。\n\n" +
+                    "“完成标记”只存在于本 App（系统日历没有完成状态），不会改动系统数据。\n\n" +
                     "包名 org.doubao.schedule"
             )
             .setPositiveButton("好", null)

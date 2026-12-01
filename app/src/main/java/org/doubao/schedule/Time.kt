@@ -93,3 +93,26 @@ object Time {
     fun now(): Long = System.currentTimeMillis()
     fun date(ms: Long): Date = Date(ms)
 }
+
+/** 系统日历全天事件的 DTSTART 是 UTC 的 00:00，转成本地那一天的 00:00 */
+fun Time.allDayToLocal(utcMs: Long): Long {
+    val utc = Calendar.getInstance(java.util.TimeZone.getTimeZone("UTC")).apply { timeInMillis = utcMs }
+    return Calendar.getInstance().apply {
+        clear()
+        set(
+            utc.get(Calendar.YEAR),
+            utc.get(Calendar.MONTH),
+            utc.get(Calendar.DAY_OF_MONTH),
+            0, 0, 0
+        )
+    }.timeInMillis
+}
+
+/** 本地某一天 00:00，转成系统日历要求的 UTC 毫秒 */
+fun Time.localToAllDay(localMs: Long): Long {
+    val c = Calendar.getInstance().apply { timeInMillis = localMs }
+    return Calendar.getInstance(java.util.TimeZone.getTimeZone("UTC")).apply {
+        clear()
+        set(c.get(Calendar.YEAR), c.get(Calendar.MONTH), c.get(Calendar.DAY_OF_MONTH), 0, 0, 0)
+    }.timeInMillis
+}

@@ -21,7 +21,6 @@ import android.widget.Toast
 
 class EditActivity : Activity() {
 
-    private lateinit var db: Db
     private lateinit var titleInput: EditText
     private lateinit var noteInput: EditText
     private lateinit var startDateBtn: TextView
@@ -31,31 +30,52 @@ class EditActivity : Activity() {
     private lateinit var allDayBox: CheckBox
     private lateinit var headTitle: TextView
     private lateinit var deleteBtn: TextView
+    private lateinit var calBtn: TextView
 
     private var editId: Long = -1
     private var startMs: Long = 0
     private var endMs: Long = 0
     private var allDay: Boolean = false
+    private var calendarId: Long = 0
+    private var recurring: Boolean = false
+    private var location: String = ""
+
+    companion object {
+        private const val SP = "schedule_prefs"
+        private const val KEY_LAST_CAL = "last_calendar_id"
+        private const val KEY_LAST_CAL_NAME = "last_calendar_name"
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        db = Db.get(this)
         window.statusBarColor = Color.parseColor(Ui.BG)
         window.navigationBarColor = Color.parseColor(Ui.BG)
 
         editId = intent.getLongExtra("id", -1L)
-        val existing = if (editId > 0) db.get(editId) else null
+        val fromIntent = intent.getLongExtra("calendar_id", 0L)
 
-        if (existing != null) {
+        val existing = if (editId > 0) CalendarStore.loadOne(this, editId) else null
+
+        if (editId > 0) {
+            if (existing == null) {
+                Toast.makeText(this, "这条日程已经被删掉了", Toast.LENGTH_LONG).show()
+                finish()
+                return
+            }
             startMs = existing.start
             endMs = existing.end
             allDay = existing.allDay
+            calendarId = existing.calendarId
+            recurring = existing.recurring
+            location = existing.location
         } else {
             val now = System.currentTimeMillis()
             val dayStart = Time.dayStart(now)
             val nextHour = dayStart + ((now + 3600_000L - dayStart) / 3600_000L) * 3600_000L
             startMs = nextHour
             endMs = nextHour + 3600_000L
+            calendarId = fromIntent
+            if (calendarId <= 0) calendarId = pickDefaultCalendar()
         }
 
         val root = LinearLayout(this)
@@ -75,11 +95,15 @@ class EditActivity : Activity() {
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
         ))
 
-        body.addView(buildTextCard(existing))
-        body.addView(Ui.space(this, 8))
+        body.addView(buildTextCard())
         body.addView(buildTimeCard())
 
-        val tip = Ui.muted(this, "数据只保存在本机，不联网、不上传。", 11f)
+        val tipText = if (recurring) {
+            "这是系统日历里的重复日程：修改会写回整个系列，改时间可能被系统日历拒绝。"
+        } else {
+            "保存后直接写入系统日历，其他 App（如系统日历、Google 日历）能同步看到。"
+        }
+        val tip = Ui.muted(this, tipText, 11f)
         val tlp = LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
         )
@@ -89,7 +113,7 @@ class EditActivity : Activity() {
         body.addView(tip)
 
         deleteBtn = TextView(this)
-        deleteBtn.text = "删除这个日程"
+        deleteBtn.text = "从系统日历中删除这条日程"
         deleteBtn.gravity = Gravity.CENTER
         deleteBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
         deleteBtn.setTextColor(Color.parseColor(Ui.BAD))
@@ -115,6 +139,7 @@ class EditActivity : Activity() {
             titleInput.setText(existing.title)
             noteInput.setText(existing.note)
         }
+        refreshCalBtn()
         refresh()
     }
 
@@ -141,7 +166,7 @@ class EditActivity : Activity() {
         return top
     }
 
-    private fun buildTextCard(existing: Event?): View {
+    private fun buildTextCard(): View {
         val card = LinearLayout(this)
         card.orientation = LinearLayout.VERTICAL
         card.setPadding(Ui.dp(this, 14f), Ui.dp(this, 6f), Ui.dp(this, 14f), Ui.dp(this, 6f))
@@ -179,6 +204,29 @@ class EditActivity : Activity() {
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
         )
         card.addView(noteInput)
+
+        card.addView(Ui.divider(this))
+
+        val calRow = LinearLayout(this)
+        calRow.orientation = LinearLayout.HORIZONTAL
+        calRow.gravity = Gravity.CENTER_VERTICAL
+        calRow.setPadding(0, Ui.dp(this, 12f), 0, Ui.dp(this, 12f))
+        calRow.layoutParams = LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+        )
+        val calTag = Ui.label(this, "日历", 12.5f, Ui.MUTED, false)
+        calTag.layoutParams = LinearLayout.LayoutParams(Ui.dp(this, 44f), ViewGroup.LayoutParams.WRAP_CONTENT)
+        calRow.addView(calTag)
+
+        calBtn = Ui.label(this, "", 13.5f, Ui.ACCENT, false)
+        calBtn.layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        calBtn.isClickable = true
+        calBtn.setOnClickListener { chooseCalendar() }
+        calRow.addView(calBtn)
+
+        val arrow = Ui.muted(this, "›", 15f)
+        calRow.addView(arrow)
+        card.addView(calRow)
 
         return card
     }
@@ -267,10 +315,59 @@ class EditActivity : Activity() {
         return row
     }
 
+    private fun pickDefaultCalendar(): Long {
+        val sp = getSharedPreferences(SP, MODE_PRIVATE)
+        val last = sp.getLong(KEY_LAST_CAL, 0)
+        if (last > 0) return last
+        val cals = CalendarStore.writableCalendars(this)
+        if (cals.isNotEmpty()) return cals[0].id
+        val all = CalendarStore.calendars(this)
+        return if (all.isNotEmpty()) all[0].id else 0
+    }
+
+    private fun refreshCalBtn() {
+        val cals = CalendarStore.calendars(this)
+        val c = cals.firstOrNull { it.id == calendarId }
+        calBtn.text = when {
+            c == null -> "未选择（点这里选一个）"
+            else -> c.name + (if (c.account.isNotBlank()) " · ${c.account}" else "") +
+                (if (!c.writable) "（只读）" else "")
+        }
+    }
+
+    private fun chooseCalendar() {
+        val cals = CalendarStore.calendars(this)
+        if (cals.isEmpty()) {
+            Toast.makeText(this, "系统里没有日历账户，先在系统日历 App 里加一个", Toast.LENGTH_LONG).show()
+            return
+        }
+        val labels = cals.map {
+            (if (it.writable) "" else "只读 · ") + it.name +
+                (if (it.account.isNotBlank()) "（${it.account}）" else "")
+        }.toTypedArray()
+        AlertDialog.Builder(this)
+            .setTitle("选择写入的日历")
+            .setItems(labels) { _, which ->
+                val c = cals[which]
+                if (!c.writable) {
+                    Toast.makeText(this, "这是只读日历，写不进去", Toast.LENGTH_SHORT).show()
+                    return@setItems
+                }
+                calendarId = c.id
+                getSharedPreferences(SP, MODE_PRIVATE).edit()
+                    .putLong(KEY_LAST_CAL, c.id)
+                    .putString(KEY_LAST_CAL_NAME, c.name)
+                    .apply()
+                refreshCalBtn()
+            }
+            .setNegativeButton("取消", null)
+            .show()
+    }
+
     private fun pickDate(isStart: Boolean) {
         val base = if (isStart) startMs else endMs
         val c = java.util.Calendar.getInstance().apply { timeInMillis = base }
-        val dlg = DatePickerDialog(
+        DatePickerDialog(
             this,
             android.R.style.Theme_Material_Dialog_Alert,
             { _, y, m, d ->
@@ -282,8 +379,7 @@ class EditActivity : Activity() {
                     endMs = Time.withDate(endMs, y, m + 1, d)
                     if (allDay) endMs = Time.dayEnd(endMs)
                     if (endMs < startMs) {
-                        startMs = endMs
-                        if (allDay) startMs = Time.dayStart(startMs)
+                        startMs = if (allDay) Time.dayStart(endMs) else endMs
                     }
                 }
                 refresh()
@@ -291,8 +387,7 @@ class EditActivity : Activity() {
             c.get(java.util.Calendar.YEAR),
             c.get(java.util.Calendar.MONTH),
             c.get(java.util.Calendar.DAY_OF_MONTH)
-        )
-        dlg.show()
+        ).show()
     }
 
     private fun pickTime(isStart: Boolean) {
@@ -304,11 +399,10 @@ class EditActivity : Activity() {
             { _, h, m ->
                 if (isStart) {
                     startMs = Time.withTime(startMs, h, m)
-                    if (endMs < startMs) endMs = startMs + 3600_000L
-                    else if (endMs - startMs < 60_000L) endMs = startMs + 3600_000L
+                    if (endMs - startMs < 60_000L) endMs = startMs + 3600_000L
                 } else {
                     endMs = Time.withTime(endMs, h, m)
-                    if (endMs < startMs) { startMs = endMs; }
+                    if (endMs < startMs) startMs = endMs
                 }
                 refresh()
             },
@@ -331,7 +425,12 @@ class EditActivity : Activity() {
     private fun save() {
         val title = titleInput.text.toString().trim()
         if (title.isEmpty()) {
-            toast("先给日程起个名字")
+            Toast.makeText(this, "先给日程起个名字", Toast.LENGTH_SHORT).show()
+            return
+        }
+        if (calendarId <= 0) {
+            Toast.makeText(this, "先选一个要写入的日历", Toast.LENGTH_LONG).show()
+            chooseCalendar()
             return
         }
         var s = startMs
@@ -341,39 +440,44 @@ class EditActivity : Activity() {
             e = Time.dayEnd(e)
         }
         if (e < s) {
-            toast("结束时间早于开始时间")
+            Toast.makeText(this, "结束时间早于开始时间", Toast.LENGTH_SHORT).show()
             return
         }
-        val note = noteInput.text.toString()
-        val done = if (editId > 0) (db.get(editId)?.done ?: false) else false
         val event = Event(
             id = if (editId > 0) editId else 0,
             title = title,
-            note = note,
+            note = noteInput.text.toString(),
             start = s,
             end = e,
             allDay = allDay,
-            done = done
+            calendarId = calendarId,
+            recurring = recurring,
+            location = location
         )
-        if (editId > 0) db.update(event) else db.insert(event)
-        toast("已保存")
-        finish()
+        try {
+            if (editId > 0) CalendarStore.update(this, event) else CalendarStore.insert(this, event)
+            Toast.makeText(this, "已写入系统日历", Toast.LENGTH_SHORT).show()
+            finish()
+        } catch (t: Throwable) {
+            Toast.makeText(this, t.message ?: "写入系统日历失败", Toast.LENGTH_LONG).show()
+        }
     }
 
     private fun confirmDelete() {
+        val extra = if (recurring) "\n\n这是重复日程，会删掉整个系列。" else ""
         AlertDialog.Builder(this)
-            .setTitle("删除日程")
-            .setMessage("删除后无法恢复。")
+            .setTitle("从系统日历删除")
+            .setMessage("删除后其他 App 里也看不到这条日程了。$extra")
             .setPositiveButton("删除") { _, _ ->
-                db.delete(editId)
-                toast("已删除")
-                finish()
+                try {
+                    CalendarStore.delete(this, editId)
+                    Toast.makeText(this, "已删除", Toast.LENGTH_SHORT).show()
+                    finish()
+                } catch (t: Throwable) {
+                    Toast.makeText(this, t.message ?: "删除失败", Toast.LENGTH_LONG).show()
+                }
             }
             .setNegativeButton("取消", null)
             .show()
-    }
-
-    private fun toast(s: String) {
-        Toast.makeText(this, s, Toast.LENGTH_SHORT).show()
     }
 }
