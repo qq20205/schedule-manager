@@ -434,5 +434,17 @@ object CalendarStore {
         if (n == 0) throw IllegalException("这条日程所在日历是只读的，删不掉")
     }
 
+    fun authority(): String = Events.CONTENT_URI.authority ?: "com.android.calendar"
+
+    /** 这条事件是不是「同步事件」（有 _SYNC_ID 的，系统通常禁止第三方删除） */
+    fun syncIdOf(ctx: Context, eventId: Long): String? = try {
+        ctx.contentResolver.query(
+            ContentUris.withAppendedId(Events.CONTENT_URI, eventId),
+            arrayOf("_sync_id", Events.CALENDAR_ACCESS_LEVEL), null, null, null
+        )?.use { c -> if (c.moveToFirst()) c.getString(0) else null }
+    } catch (t: Throwable) {
+        null
+    }
+
     class IllegalException(msg: String) : Exception(msg)
 }

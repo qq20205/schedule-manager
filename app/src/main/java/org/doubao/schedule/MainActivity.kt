@@ -33,12 +33,14 @@ class MainActivity : Activity() {
     private var showDone: Boolean = false
     /** 0 = 按日程（与系统 Events 表 1:1）  1 = 按日期展开 */
     private var viewMode: Int = 0
+    private var rootMode: Boolean = false
     private var firstLoad = true
 
     companion object {
         private const val REQ_CAL = 1001
         private const val SP = "schedule_prefs"
         private const val KEY_DONE = "done_ids"
+        private const val KEY_ROOT_DELETE = "root_delete"
         private const val KEY_LAST_CAL = "last_calendar_id"
         private const val KEY_LAST_CAL_NAME = "last_calendar_name"
 
@@ -116,6 +118,11 @@ class MainActivity : Activity() {
         Ui.onSystemBarInsets(root) { top, bottom ->
             root.setPadding(0, top, 0, bottom)
         }
+
+        rootMode = getSharedPreferences(SP, MODE_PRIVATE).getBoolean(KEY_ROOT_DELETE, false)
+        Thread {
+            RootShell.check()
+        }.start()
 
         if (CalendarStore.hasPermission(this)) load() else askPermission()
     }
@@ -440,37 +447,84 @@ class MainActivity : Activity() {
     private fun deleteAll(list: List<Event>) {
         var ok = 0
         val failed = ArrayList<String>()
+
         for (x in list) {
-            try {
-                CalendarStore.delete(this, x.id)
-                if (CalendarStore.loadOne(this, x.id) != null) {
-                    failed.add(CalendarStore.calendarName(this, x.calendarId) + "（删了还在）")
-                } else {
-                    ok++
+            var deleted = false
+            var reason = ""
+
+            if (rootMode) {
+                val r = RootShell.deleteEvent(this, x.id, CalendarStore.authority())
+                deleted = r.first
+                reason = r.second
+                if (!deleted && r.second.contains("没有 su")) {
+                    // root 不可用时退回普通删除
+                    val normal = tryDeleteNormally(x)
+                    deleted = normal.first
+                    reason = normal.second
                 }
-            } catch (t: Throwable) {
-                failed.add(CalendarStore.calendarName(this, x.calendarId) + "：" + (t.message ?: "删除失败"))
+            } else {
+                val normal = tryDeleteNormally(x)
+                deleted = normal.first
+                reason = normal.second
             }
+
+            if (deleted) ok++ else failed.add(CalendarStore.calendarName(this, x.calendarId) + "：" + reason)
         }
-        // 顺手清掉本地完成标记，避免已删的 id 还挂着
+
         val done = doneIds(this)
         for (x in list) done.remove(x.id)
         saveDoneIds(this, done)
-
         load()
 
         if (failed.isEmpty()) {
             Toast.makeText(this, "已删除 $ok 条", Toast.LENGTH_SHORT).show()
+            return
+        }
+
+        val hint = if (rootMode) {
+            "\n\nRoot 删除也失败了，说明是系统日历 provider 层面拒绝（同步账户的事件）。"
+        } else if (RootShell.granted) {
+            "\n\n这台机器有 root，可以到右上角菜单打开「Root 删除」再试一次。"
         } else {
-            AlertDialog.Builder(this)
-                .setTitle("有 ${failed.size} 条没删掉")
-                .setMessage(
-                    failed.joinToString("\n") +
-                        "\n\n这些日程所在的日历可能是只读的（比如厂商预置、订阅日历），" +
-                        "系统不允许第三方 App 删除，只能到系统日历 App 里停用或删除该日历。"
-                )
-                .setPositiveButton("好", null)
-                .show()
+            "\n\n这台机器没有 root（Shizuku 提供的是 shell 权限，不是 root），打不开 Root 删除。"
+        }
+
+        AlertDialog.Builder(this)
+            .setTitle("有 ${failed.size} 条没删掉")
+            .setMessage(failed.joinToString("\n") + hint)
+            .setPositiveButton("好", null)
+            .setNeutralButton("去系统日历删") { _, _ ->
+                try {
+                    val first = list[0]
+                    val i = android.content.Intent(android.content.Intent.ACTION_VIEW)
+                    i.data = android.content.ContentUris.withAppendedId(
+                        android.provider.CalendarContract.Events.CONTENT_URI, first.id
+                    )
+                    startActivity(i)
+                } catch (t: Throwable) {
+                    Toast.makeText(this, "跳不过去，手动打开系统日历 App 删吧", Toast.LENGTH_LONG).show()
+                }
+            }
+            .show()
+    }
+
+    private fun tryDeleteNormally(x: Event): Pair<Boolean, String> {
+        return try {
+            CalendarStore.delete(this, x.id)
+            if (CalendarStore.loadOne(this, x.id) == null) {
+                true to ""
+            } else {
+                val sync = CalendarStore.syncIdOf(this, x.id)
+                false to if (!sync.isNullOrBlank()) {
+                    "这是同步事件（_sync_id=$sync），系统禁止第三方删除"
+                } else if (!CalendarStore.calendarWritable(this, x.calendarId)) {
+                    "该日历是只读的"
+                } else {
+                    "provider 拒绝了删除，但没给原因"
+                }
+            }
+        } catch (t: Throwable) {
+            false to (t.javaClass.simpleName + "：" + (t.message ?: "删除失败"))
         }
     }
 
@@ -504,6 +558,7 @@ class MainActivity : Activity() {
         val labels = arrayOf(
             if (showDone) "隐藏已完成" else "显示已完成",
             if (viewMode == 0) "切换为：按日期展开" else "切换为：按日程列表",
+            if (rootMode) "Root 删除：已开启" else "Root 删除：关闭",
             "查看系统日历列表",
             "关于 / 数据诊断"
         )
@@ -525,11 +580,43 @@ class MainActivity : Activity() {
                             Toast.LENGTH_SHORT
                         ).show()
                     }
-                    2 -> showCalendars()
-                    3 -> showAbout()
+                    2 -> toggleRoot()
+                    3 -> showCalendars()
+                    4 -> showAbout()
                 }
             }
             .show()
+    }
+
+    private fun toggleRoot() {
+        if (rootMode) {
+            rootMode = false
+            getSharedPreferences(SP, MODE_PRIVATE).edit().putBoolean(KEY_ROOT_DELETE, false).apply()
+            Toast.makeText(this, "已关闭 Root 删除", Toast.LENGTH_SHORT).show()
+            return
+        }
+        Toast.makeText(this, "正在申请 root，请在弹窗里允许…", Toast.LENGTH_LONG).show()
+        Thread {
+            val ok = RootShell.check()
+            runOnUiThread {
+                if (ok) {
+                    rootMode = true
+                    getSharedPreferences(SP, MODE_PRIVATE).edit().putBoolean(KEY_ROOT_DELETE, true).apply()
+                    Toast.makeText(this, "已开启 Root 删除（uid=0）", Toast.LENGTH_SHORT).show()
+                } else {
+                    AlertDialog.Builder(this)
+                        .setTitle("拿不到 root")
+                        .setMessage(
+                            RootShell.status +
+                                "\n\nShizuku 只是把 shell 权限借给 App，不等于是 root；" +
+                                "要用 root 删除，需要设备本身有 su（Magisk / KernelSU 之类）。" +
+                                "\n\n没有 root 的话，多数同步日历事件只能到系统日历 App 里删。"
+                        )
+                        .setPositiveButton("好", null)
+                        .show()
+                }
+            }
+        }.start()
     }
 
     private fun showCalendars() {
@@ -560,7 +647,7 @@ class MainActivity : Activity() {
         val diag = if (CalendarStore.hasPermission(this)) CalendarStore.diagnose(this) else "缺少日历权限"
         val shown = adapter.rows.count { it is ScheduleAdapter.Row.Item }
         AlertDialog.Builder(this)
-            .setTitle("日程管家 1.4")
+            .setTitle("日程管家 1.6")
             .setMessage(
                 "直接管理系统日历：读取手机里所有日历（含 Google、本地、厂商账户）已有的日程，" +
                     "新建、修改、删除都会写回系统日历，其他 App 同步可见。\n\n" +

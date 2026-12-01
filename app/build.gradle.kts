@@ -11,8 +11,8 @@ android {
         applicationId = "org.doubao.schedule"
         minSdk = 24
         targetSdk = 35
-        versionCode = 6
-        versionName = "1.5"
+        versionCode = 7
+        versionName = "1.6"
     }
 
     // 固定签名：debug 也用这把 key，保证后续版本能覆盖安装
