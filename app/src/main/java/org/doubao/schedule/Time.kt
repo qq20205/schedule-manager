@@ -69,11 +69,14 @@ object Time {
 
     fun fmtRelativeDay(ms: Long): String {
         val diff = dayDiff(dayStart(ms), dayStart(System.currentTimeMillis()))
-        return when (diff) {
-            0 -> "今天"
-            1 -> "明天"
-            -1 -> "昨天"
-            2 -> "后天"
+        val y = cal(ms).get(Calendar.YEAR)
+        val cy = cal(System.currentTimeMillis()).get(Calendar.YEAR)
+        return when {
+            diff == 0 -> "今天"
+            diff == 1 -> "明天"
+            diff == -1 -> "昨天"
+            diff == 2 -> "后天"
+            y != cy -> "${y}年${fmtDayCn(ms)}"
             else -> fmtDayCn(ms)
         }
     }

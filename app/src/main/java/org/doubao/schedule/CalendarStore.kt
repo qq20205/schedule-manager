@@ -22,8 +22,9 @@ data class CalInfo(
 
 object CalendarStore {
 
-    private const val RANGE_BACK = 400L * 24 * 3600 * 1000
-    private const val RANGE_FORWARD = 400L * 24 * 3600 * 1000
+    private const val WINDOW_BACK = 60L * 24 * 3600 * 1000
+    private const val WINDOW_FORWARD = 420L * 24 * 3600 * 1000
+    private const val MAX_PER_SERIES = 60
 
     fun hasPermission(ctx: Context): Boolean {
         val r = ctx.checkSelfPermission(Manifest.permission.READ_CALENDAR)
@@ -85,16 +86,111 @@ object CalendarStore {
         return mn to mx
     }
 
+    /** 直接读 Events 表：系统里到底有多少条日程，一条就是一个 */
+    fun events(ctx: Context): List<Event> {
+        val proj = arrayOf(
+            Events._ID,
+            Events.CALENDAR_ID,
+            Events.TITLE,
+            Events.DESCRIPTION,
+            Events.DTSTART,
+            Events.DTEND,
+            Events.ALL_DAY,
+            Events.RRULE,
+            Events.EVENT_LOCATION,
+            Events.CALENDAR_COLOR,
+            Events.STATUS
+        )
+        val out = ArrayList<Event>()
+        try {
+            ctx.contentResolver.query(Events.CONTENT_URI, proj, null, null, null)?.use { c ->
+                while (c.moveToNext()) {
+                    val allDay = c.getInt(6) == 1
+                    val rawStart = c.getLong(4)
+                    val rawEnd = c.getLong(5)
+                    val start = when {
+                        rawStart <= 0 -> 0L
+                        allDay -> Time.allDayToLocal(rawStart)
+                        else -> rawStart
+                    }
+                    val end = when {
+                        rawEnd <= 0 -> if (start > 0) Time.dayEnd(start) else 0L
+                        allDay -> Time.allDayToLocal(rawEnd) - 1L
+                        else -> rawEnd
+                    }
+                    out.add(
+                        Event(
+                            id = c.getLong(0),
+                            title = c.getString(2) ?: "(无标题)",
+                            note = c.getString(3) ?: "",
+                            start = start,
+                            end = end,
+                            allDay = allDay,
+                            calendarId = c.getLong(1),
+                            recurring = !c.getString(7).isNullOrBlank(),
+                            color = c.getInt(9),
+                            location = c.getString(8) ?: "",
+                            freq = freqOf(c.getString(7)),
+                            canceled = c.getInt(10) == Events.STATUS_CANCELED,
+                            hasTime = rawStart > 0
+                        )
+                    )
+                }
+            }
+        } catch (t: Throwable) {
+            return emptyList()
+        }
+        return out.sortedBy { if (it.start > 0) it.start else Long.MAX_VALUE }
+    }
+
+    private fun freqOf(rrule: String?): String {
+        if (rrule.isNullOrBlank()) return ""
+        val m = Regex("FREQ=([A-Z]+)").find(rrule.uppercase()) ?: return "OTHER"
+        return m.groupValues[1]
+    }
+
+    /** 每个重复系列的下一次发生时间（找不到就用最近的一次过去） */
+    fun nextOccurrences(ctx: Context): Map<Long, Long> {
+        val now = System.currentTimeMillis()
+        val builder = Instances.CONTENT_URI.buildUpon()
+        ContentUris.appendId(builder, now - 30L * 24 * 3600 * 1000)
+        ContentUris.appendId(builder, now + 3L * 365 * 24 * 3600 * 1000)
+        val uri: Uri = builder.build()
+        val proj = arrayOf(Instances.EVENT_ID, Instances.BEGIN, Instances.ALL_DAY)
+
+        val future = HashMap<Long, Long>()
+        val past = HashMap<Long, Long>()
+        try {
+            ctx.contentResolver.query(uri, proj, null, null, null)?.use { c ->
+                while (c.moveToNext()) {
+                    val id = c.getLong(0)
+                    val raw = c.getLong(1)
+                    val allDay = c.getInt(2) == 1
+                    val begin = if (allDay) Time.allDayToLocal(raw) else raw
+                    if (begin >= now) {
+                        val cur = future[id]
+                        if (cur == null || begin < cur) future[id] = begin
+                    } else {
+                        val cur = past[id]
+                        if (cur == null || begin > cur) past[id] = begin
+                    }
+                }
+            }
+        } catch (t: Throwable) {
+            return emptyMap()
+        }
+        val out = HashMap<Long, Long>()
+        for ((k, v) in future) out[k] = v
+        for ((k, v) in past) if (!out.containsKey(k)) out[k] = v
+        return out
+    }
+
     /** 读取系统日程（含重复日程展开），按开始时间升序 */
     fun instances(ctx: Context, query: String?): List<Event> {
         val now = System.currentTimeMillis()
-        // 用 Events 表里真实的最早/最晚时间决定展开范围，避免固定 ±400 天漏掉老日程
-        val b = bounds(ctx)
-        val from = if (b != null) minOf(b.first, now - RANGE_BACK) else now - RANGE_BACK
-        val to = if (b != null) maxOf(b.second, now + RANGE_FORWARD) else now + RANGE_FORWARD
         val builder = Instances.CONTENT_URI.buildUpon()
-        ContentUris.appendId(builder, from - 24L * 3600 * 1000)
-        ContentUris.appendId(builder, to + 24L * 3600 * 1000)
+        ContentUris.appendId(builder, now - WINDOW_BACK)
+        ContentUris.appendId(builder, now + WINDOW_FORWARD)
         val uri: Uri = builder.build()
 
         val proj = arrayOf(
@@ -118,6 +214,7 @@ object CalendarStore {
         }
 
         val out = ArrayList<Event>()
+        val perSeries = HashMap<Long, Int>()
         try {
             ctx.contentResolver.query(uri, proj, sb.toString(), args, null)?.use { c ->
                 while (c.moveToNext()) {
@@ -131,6 +228,10 @@ object CalendarStore {
                     val rrule = c.getString(7)
                     val loc = c.getString(8) ?: ""
                     val color = c.getInt(9)
+
+                    val seen = perSeries[eventId] ?: 0
+                    if (seen >= MAX_PER_SERIES) continue
+                    perSeries[eventId] = seen + 1
 
                     val begin: Long
                     var end: Long

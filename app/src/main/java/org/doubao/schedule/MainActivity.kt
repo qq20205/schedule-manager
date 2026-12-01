@@ -31,7 +31,8 @@ class MainActivity : Activity() {
 
     private var query: String = ""
     private var showDone: Boolean = false
-    private var foldRecurring: Boolean = false
+    /** 0 = 按日程（与系统 Events 表 1:1）  1 = 按日期展开 */
+    private var viewMode: Int = 0
     private var firstLoad = true
 
     companion object {
@@ -286,11 +287,32 @@ class MainActivity : Activity() {
     private fun load() {
         if (!CalendarStore.hasPermission(this)) return
         val done = doneIds(this)
-        var events = CalendarStore.instances(this, query.ifBlank { null })
+        val raw: List<Event> = if (viewMode == 0) {
+            val nextMap = CalendarStore.nextOccurrences(this)
+            CalendarStore.events(this).map { e ->
+                val occ = nextMap[e.id]
+                if (e.recurring && occ != null && occ > 0) {
+                    val dur = if (e.allDay) 0L else (e.end - e.start).coerceAtLeast(60_000L)
+                    e.copy(
+                        start = occ,
+                        end = if (e.allDay) Time.dayEnd(occ) else occ + dur
+                    )
+                } else e
+            }
+        } else {
+            CalendarStore.instances(this, null)
+        }
+
+        var events = raw
+            .filter { !it.canceled }
             .map { it.copy(done = done.contains(it.id)) }
             .filter { showDone || !it.done }
+            .filter {
+                if (query.isBlank()) true
+                else it.title.contains(query, true) || it.note.contains(query, true)
+            }
+
         val seriesCount = events.map { it.id }.distinct().size
-        if (foldRecurring) events = foldSeries(events)
 
         val rows = ArrayList<ScheduleAdapter.Row>()
         val groups = LinkedHashMap<String, MutableList<Event>>()
@@ -317,44 +339,22 @@ class MainActivity : Activity() {
             val todayCount = events.count {
                 !it.done && Time.isSameDay(it.start, System.currentTimeMillis())
             }
-            subtitle.text = if (foldRecurring) {
+            subtitle.text = if (viewMode == 0) {
                 "$todayCount 项今天 · 共 $seriesCount 个日程"
             } else {
                 "$todayCount 项今天 · ${events.size} 条 · $seriesCount 个日程"
             }
-            emptyTitle.text = "这段时间没有日程"
-            emptySub.text = "系统日历里未来一年内都是空的，新建一条试试"
+            emptyTitle.text = if (viewMode == 0) "系统日历里还没有日程" else "这段时间没有日程"
+            emptySub.text = if (viewMode == 0) {
+                "新建一条，会直接写进系统日历"
+            } else {
+                "日期视图只覆盖前后约一年，切到日程视图看全部"
+            }
         }
 
         if (firstLoad && rows.isNotEmpty()) {
             firstLoad = false
             scrollToToday()
-        }
-    }
-
-    /** 重复日程每个系列只留最近一次（未来的取最近，全过期的取最后一次） */
-    private fun foldSeries(list: List<Event>): List<Event> {
-        val now = System.currentTimeMillis()
-        val keep = HashMap<Long, Event>()
-        for (e in list) {
-            if (!e.recurring) continue
-            val cur = keep[e.id]
-            if (cur == null) {
-                keep[e.id] = e
-                continue
-            }
-            val curPast = cur.start < now
-            val newPast = e.start < now
-            when {
-                curPast && !newPast -> keep[e.id] = e
-                !curPast && newPast -> {}
-                newPast -> if (e.start > cur.start) keep[e.id] = e
-                else -> if (e.start < cur.start) keep[e.id] = e
-            }
-        }
-        return list.filter {
-            if (!it.recurring) true
-            else keep[it.id]?.let { k -> k.start == it.start && k.end == it.end } == true
         }
     }
 
@@ -452,7 +452,7 @@ class MainActivity : Activity() {
     private fun showMore() {
         val labels = arrayOf(
             if (showDone) "隐藏已完成" else "显示已完成",
-            if (foldRecurring) "重复日程：展开每次" else "重复日程：合并成一条",
+            if (viewMode == 0) "切换为：按日期展开" else "切换为：按日程列表",
             "查看系统日历列表",
             "关于 / 数据诊断"
         )
@@ -464,12 +464,13 @@ class MainActivity : Activity() {
                         load()
                     }
                     1 -> {
-                        foldRecurring = !foldRecurring
+                        viewMode = if (viewMode == 0) 1 else 0
                         firstLoad = true
                         load()
                         Toast.makeText(
                             this,
-                            if (foldRecurring) "重复日程已合并，一个系列显示一条" else "重复日程每条出现都会列出",
+                            if (viewMode == 0) "每个日程一条，数量和系统日历一致"
+                            else "按日期展开，重复日程每次都会列出",
                             Toast.LENGTH_SHORT
                         ).show()
                     }
@@ -508,7 +509,7 @@ class MainActivity : Activity() {
         val diag = if (CalendarStore.hasPermission(this)) CalendarStore.diagnose(this) else "缺少日历权限"
         val shown = adapter.rows.count { it is ScheduleAdapter.Row.Item }
         AlertDialog.Builder(this)
-            .setTitle("日程管家 1.3")
+            .setTitle("日程管家 1.4")
             .setMessage(
                 "直接管理系统日历：读取手机里所有日历（含 Google、本地、厂商账户）已有的日程，" +
                     "新建、修改、删除都会写回系统日历，其他 App 同步可见。\n\n" +

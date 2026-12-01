@@ -94,10 +94,15 @@ class ScheduleAdapter(
             e.allDay -> Ui.ACCENT
             else -> Ui.TEXT
         }
+        val timeStr = when {
+            e.allDay -> "全天"
+            !e.hasTime -> "无时间"
+            else -> Time.fmtTime(e.start)
+        }
         val timeText = Ui.label(
             ctx,
-            if (e.allDay) "全天" else Time.fmtTime(e.start),
-            if (e.allDay) 12.5f else 15f,
+            timeStr,
+            if (e.allDay || !e.hasTime) 12.5f else 15f,
             timeColor,
             true
         )
@@ -126,13 +131,37 @@ class ScheduleAdapter(
         textLp.rightMargin = Ui.dp(ctx, 8f)
         textBox.layoutParams = textLp
 
+        val titleRow = LinearLayout(ctx)
+        titleRow.orientation = LinearLayout.HORIZONTAL
+        titleRow.gravity = Gravity.CENTER_VERTICAL
+        titleRow.layoutParams = LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+        )
+
         val title = Ui.label(
             ctx, e.title, 14.5f, if (e.done) Ui.MUTED else Ui.TEXT, false
         )
         title.maxLines = 2
         title.ellipsize = TextUtils.TruncateAt.END
         if (e.done) title.paintFlags = title.paintFlags or Paint.STRIKE_THRU_TEXT_FLAG
-        textBox.addView(title)
+        title.layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        titleRow.addView(title)
+
+        if (e.freqLabel.isNotEmpty()) {
+            val chip = TextView(ctx)
+            chip.text = e.freqLabel
+            chip.setTextSize(TypedValue.COMPLEX_UNIT_SP, 9.5f)
+            chip.setTextColor(Color.parseColor(Ui.ACCENT))
+            chip.background = Ui.rounded("#22304A", 6f, ctx)
+            chip.setPadding(Ui.dp(ctx, 5f), Ui.dp(ctx, 2f), Ui.dp(ctx, 5f), Ui.dp(ctx, 2f))
+            val lp = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT
+            )
+            lp.leftMargin = Ui.dp(ctx, 6f)
+            chip.layoutParams = lp
+            titleRow.addView(chip)
+        }
+        textBox.addView(titleRow)
 
         if (e.note.isNotBlank()) {
             val note = Ui.muted(ctx, e.note, 11.5f)
